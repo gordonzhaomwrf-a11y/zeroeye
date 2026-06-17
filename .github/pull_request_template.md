@@ -1,26 +1,32 @@
-## Summary
+## Description
 
-<!-- Required: Briefly describe what this PR does and why. -->
+<!-- Provide a clear and concise description of the changes. If this PR addresses an issue, please link it here. -->
 
-## Changes
+Fixes #<issue-number>
 
-<!-- Required: List the notable code, docs, test, or configuration changes. -->
+## Type of Change
 
-## Testing
-
-<!-- Required: Describe what you ran locally and the results. Include relevant commands. Verifying the build locally is required. -->
+- [ ] Bug fix
+- [ ] New feature
+- [ ] Documentation update
+- [ ] Refactoring / code cleanup
+- [ ] Build / CI change
 
 ## Checklist
 
-- [ ] Relevant modules affected by these changes build locally
-- [ ] Tests pass locally
-- [ ] Diagnostic build log is committed in this PR
-- [ ] Documentation has been updated, if applicable
-- [ ] Configuration or schema changes are documented, if applicable
-- [ ] No generated build artifacts are committed, except the required diagnostic build log
-- [ ] Changes are scoped to the PR purpose and avoid unrelated cleanup
-- [ ] Security, privacy, and error-handling implications have been considered
+- [ ] I have read the [Contributing Guidelines](../CONTRIBUTING.md)
+- [ ] I have included diagnostic artifacts from `python3 build.py` in this PR
+- [ ] I have added or updated tests (if applicable)
+- [ ] The code follows the project's style (see `.editorconfig`)
+- [ ] I have updated the documentation (if applicable)
 
----
+## Diagnostic Files
 
-- [ ] I would like to request that my diagnostic build log is removed before merging
+<!-- Please confirm that the diagnostic `.logd` and `.json` files are included in the branch. -->
+
+- [ ] `diagnostic/build-*.logd`
+- [ ] `diagnostic/build-*-metadata.json`
+
+## Additional Notes
+
+<!-- Any additional information that might help reviewers. -->
