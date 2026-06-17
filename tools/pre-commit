@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "Running pre-commit diagnostic build..."
+# Run build.py to generate diagnostic artifacts
+if ! python3 build.py; then
+    echo "ERROR: build.py failed. Commit aborted."
+    exit 1
+fi
+
+# Stage diagnostic directory if it exists and has changes
+if [ -d "diagnostic" ]; then
+    git add diagnostic/
+fi
+
+echo "Diagnostic artifacts generated and staged successfully."
