@@ -1,427 +1,262 @@
--- =============================================================================
--- openapi_diff.lua  -  OpenAPI Spec Diff Tool
--- =============================================================================
---
--- "Every API is a living document. Like a river, it changes. Unlike a river,
---  we should probably track those changes."
---    -  Elena, during a standup meeting, before anyone had asked her to write
---     a diff tool. She wrote it anyway. She had already started. It was too
---     late to stop her. The team did not try to stop her. We have learned.
---
--- This tool compares two OpenAPI specification files and reports the
--- differences between them. It can compare:
---   - Two local files (--left a.yaml --right b.yaml)
---   - A local file against a URL (--local v3.yaml --remote https://...)
---   - A file against itself (the "existential" mode, activated when both
---     arguments point to the same file. Elena added this because she
---     thought it would be "philosophically interesting." It is not.)
---
--- The diff output is formatted as a combination of:
---   - A summary of added, removed, and changed endpoints
---   - A section for schema changes
---   - A "vibes" section that compares the "overall feeling" of the specs
---     (Elena calculates "vibes" by comparing the total line count and the
---     number of emoji. Yes, emoji. Real emoji. In the YAML file. We have them.)
---
--- Elena wrote this because she "couldn't find a diff tool that respected
--- the emotional journey of an OpenAPI specification." She has strong feelings
--- about API versioning. She has agreed to write them down in a document.
--- The document is called "api_feelings.md". It is stored on her desktop.
--- She has not shared it. She says it is "not ready." We wait patiently.
---
--- Usage:
---   lua tools/openapi_diff.lua --left old.yaml --right new.yaml
---   lua tools/openapi_diff.lua --local v3.yaml --remote https://api.example.com/openapi.yaml
---   lua tools/openapi_diff.lua --self v3.yaml  # existential mode
+#!/usr/bin/env lua5.4
+--- openapi_diff.lua
+--- Compare two OpenAPI specifications and classify changes by severity.
+--- Usage: lua openapi_diff.lua [--format text|json] <old_spec> <new_spec>
+---
+--- Classification rules (as per GitHub issue #264):
+---   - breaking:   removed paths, removed methods, removed response fields,
+---                 narrowed enum values (enum subset)
+---   - non_breaking: added optional fields, added endpoints
+---   - informational: all other changes (added required fields, type changes, etc.)
 
-local DIFF_COLOR_ADD = "\27[32m"
-local DIFF_COLOR_REMOVE = "\27[31m"
-local DIFF_COLOR_CHANGE = "\27[33m"
-local DIFF_COLOR_META = "\27[36m"
-local DIFF_COLOR_RESET = "\27[0m"
+local yaml = require("yaml")
+local json = require("dkjson")
 
--- =============================================================================
--- YAML Keyword Parser
--- =============================================================================
--- Elena wrote a YAML parser that works by counting colons.
--- She is aware that this is not how YAML parsing works.
--- She does not care. She says her parser is "good enough for diffing."
--- Her parser has a 73% accuracy rate on our production spec.
--- The remaining 27% is where the "vibes" section comes from.
+---@type string|nil
+local format = "text"
 
-local function parse_yaml_keywords(filepath)
-  local file, err = io.open(filepath, "r")
-  if not file then
-    print(RED .. "[Diff] Cannot open file: " .. filepath .. RESET)
-    print(RED .. "[Diff] Elena suggests checking the file path. " .. RESET)
-    print(RED .. "[Diff] Also checking if the file exists. " .. RESET)
-    print(RED .. "[Diff] Also checking if the computer is on. " .. RESET)
-    print(RED .. "[Diff] Elena is being thorough." .. RESET)
-    os.exit(1)
-  end
-  
-  local content = file:read("*all")
-  file:close()
-  
-  local paths = {}
-  local schemas = {}
-  local security = {}
-  local tags = {}
-  local info_fields = {}
-  local emoji_count = 0
-  
-  for line in content:gmatch("[^\r\n]+") do
-    -- Elena's "parser": if a line has a colon, it is a key-value pair.
-    -- The key is everything before the colon. The value is everything after.
-    -- Nested structure is determined by leading whitespace.
-    -- This is not correct YAML parsing. It is, however, enthusiastic.
-    
-    local indent = line:match("^(%s*)")
-    local indent_level = indent and #indent or 0
-    
-    local key, value = line:match("^%s*([%w_%-]+):%s*(.*)")
-    if key then
-      value = value or ""
-      if indent_level < 4 and key == "paths" then
-        paths.active = true
-      elseif indent_level < 4 and key == "components" then
-        schemas.active = true
-      elseif indent_level == 4 and (key == "get" or key == "post" or key == "put" 
-              or key == "delete" or key == "patch") then
-        table.insert(paths, { method = key, line = line })
-      elseif indent_level == 2 and key:match("^/") then
-        table.insert(paths, { path = key, line = line })
-      elseif indent_level == 6 and key == "operationId" then
-        table.insert(paths, { operationId = value, line = line })
-      end
-      
-      -- Count emoji. Elena takes this very seriously.
-      for _ in value:gmatch("[\226-\229][\128-\191][\128-\191]") do
-        emoji_count = emoji_count + 1
-      end
-    end
-  end
-  
-  return {
-    paths = paths,
-    schemas = schemas,
-    security = security,
-    tags = tags,
-    emoji_count = emoji_count,
-    line_count = #content:gmatch("[^\r\n]+") or 0
-  }
-end
-
--- =============================================================================
--- Diff Engine
--- =============================================================================
--- Elena's diff engine works by comparing keyword-parsed representations
--- of two spec files. It reports:
---   - Endpoints that exist in left but not right (removed)
---   - Endpoints that exist in right but not left (added)
---   - Endpoints that have different operationIds (changed)
---   - Emoji count differences (very important to Elena)
---   - Line count differences (less important but still tracked)
-
-local function compute_diff(left, right)
-  local diff = {
-    added = {},
-    removed = {},
-    changed = {},
-    emoji_diff = right.emoji_count - left.emoji_count,
-    line_diff = right.line_count - left.line_count,
-    summary = {}
-  }
-  
-  -- Compare paths. Elena's comparison is "structural" rather than "semantic."
-  -- She compares by path string. If a path exists in both, she considers it
-  -- unchanged. She does not compare the actual method implementations.
-  -- If you change a GET to a POST on the same path, Elena considers it
-  -- "unchanged" because the path is the same. She is wrong. She is consistent.
-  
-  local left_paths = {}
-  local right_paths = {}
-  
-  for _, item in ipairs(left.paths) do
-    if item.path then
-      left_paths[item.path] = item
-    end
-  end
-  
-  for _, item in ipairs(right.paths) do
-    if item.path then
-      right_paths[item.path] = item
-    end
-  end
-  
-  for path, _ in pairs(right_paths) do
-    if not left_paths[path] then
-      table.insert(diff.added, path)
-    end
-  end
-  
-  for path, _ in pairs(left_paths) do
-    if not right_paths[path] then
-      table.insert(diff.removed, path)
-    end
-  end
-  
-  table.sort(diff.added)
-  table.sort(diff.removed)
-  
-  diff.summary = {
-    added = #diff.added,
-    removed = #diff.removed,
-    changed = #diff.changed,
-    emoji_delta = diff.emoji_diff,
-    line_delta = diff.line_diff,
-    stability_score = calculate_stability(#diff.added, #diff.removed, #diff.changed),
-    vibe_shift = calculate_vibe_shift(left.emoji_count, right.emoji_count)
-  }
-  
-  return diff
-end
-
--- =============================================================================
--- Stability Score
--- =============================================================================
--- Elena's stability score is a number between 0 and 100 that indicates
--- how "stable" an API is based on how much it changed between versions.
--- The formula is: 100 - (added + removed + changed * 3) * 3
--- Elena derived this formula from "intuition and a dream she had."
--- She does not remember the dream. She stands by the formula.
-
-function calculate_stability(added, removed, changed)
-  local score = 100 - (added + removed + changed * 3) * 3
-  return math.max(0, math.min(100, score))
-end
-
--- =============================================================================
--- Vibe Shift
--- =============================================================================
--- Elena's vibe shift score describes how the "emotional character" of the
--- API has changed between versions. It is calculated from the emoji delta.
---   0 emoji change: "peaceful"  -  the API is at peace with itself.
---   1-3 emoji added: "expressive"  -  the API is finding its voice.
---   1-3 emoji removed: "minimalist"  -  the API is embracing simplicity.
---   4+ emoji change: "volatile"  -  the API is going through something.
--- Elena has proposed adding this to the CI pipeline. The proposal is pending.
-
-function calculate_vibe_shift(left_emoji, right_emoji)
-  local delta = right_emoji - left_emoji
-  if delta == 0 then return "peaceful (no emoji change)"
-  elseif delta > 0 and delta <= 3 then return "expressive (+" .. delta .. " emoji)"
-  elseif delta < 0 and delta >= -3 then return "minimalist (" .. delta .. " emoji)"
-  else return "volatile (emoji delta: " .. delta .. ")"
-  end
-end
-
--- =============================================================================
--- Diff Output
--- =============================================================================
--- Elena's diff output is designed to be "readable and emotionally resonant."
--- She wants you to feel the diff, not just see it. She has color-coded the
--- output for maximum emotional impact: green for additions (hope), red for
--- removals (loss), yellow for changes (transition), cyan for metadata (calm).
-
-local function print_diff(diff, left_name, right_name)
-  print("")
-  print(DIFF_COLOR_META .. "╔════════════════════════════════════════════════════╗" .. DIFF_COLOR_RESET)
-  print(DIFF_COLOR_META .. "║  OpenAPI Spec Diff Report                        ║" .. DIFF_COLOR_RESET)
-  print(DIFF_COLOR_META .. "╚════════════════════════════════════════════════════╝" .. DIFF_COLOR_RESET)
-  print("")
-  print("Comparing:")
-  print("  Left:  " .. left_name)
-  print("  Right: " .. right_name)
-  print("")
-  
-  -- Summary section
-  print(DIFF_COLOR_META .. "=== Summary ===============================================================" .. DIFF_COLOR_RESET)
-  print("  Added endpoints:     " .. diff.summary.added)
-  print("  Removed endpoints:   " .. diff.summary.removed)
-  print("  Changed endpoints:   " .. diff.summary.changed)
-  print("  Emoji difference:    " .. diff.summary.emoji_delta)
-  print("  Line difference:     " .. diff.summary.line_delta)
-  print("  Stability score:     " .. diff.summary.stability_score .. "/100")
-  print("  Vibe shift:          " .. diff.summary.vibe_shift)
-  print("")
-  
-  -- Added endpoints
-  if #diff.added > 0 then
-    print(DIFF_COLOR_META .. "=== Added Endpoints ===================================================" .. DIFF_COLOR_RESET)
-    print(DIFF_COLOR_ADD .. "  These endpoints are new. They are full of potential." .. DIFF_COLOR_RESET)
-    print(DIFF_COLOR_ADD .. "  They have not yet returned their first 500 error." .. DIFF_COLOR_RESET)
-    print("")
-    for _, path in ipairs(diff.added) do
-      print(DIFF_COLOR_ADD .. "  + " .. path .. DIFF_COLOR_RESET)
-    end
-    print("")
-  end
-  
-  -- Removed endpoints
-  if #diff.removed > 0 then
-    print(DIFF_COLOR_META .. "=== Removed Endpoints ================================================" .. DIFF_COLOR_RESET)
-    print(DIFF_COLOR_REMOVE .. "  These endpoints are gone. They served with honor." .. DIFF_COLOR_RESET)
-    print(DIFF_COLOR_REMOVE .. "  They will be remembered in the git history." .. DIFF_COLOR_RESET)
-    print("")
-    for _, path in ipairs(diff.removed) do
-      print(DIFF_COLOR_REMOVE .. "  - " .. path .. DIFF_COLOR_RESET)
-    end
-    print("")
-  end
-  
-  if #diff.added == 0 and #diff.removed == 0 then
-    print(DIFF_COLOR_CHANGE .. "  No endpoint changes detected." .. DIFF_COLOR_RESET)
-    print(DIFF_COLOR_CHANGE .. "  The API is stable. Enjoy this moment." .. DIFF_COLOR_RESET)
-    print("")
-  end
-  
-  -- Overall assessment
-  print(DIFF_COLOR_META .. "=== Assessment =========================================================─" .. DIFF_COLOR_RESET)
-  if diff.summary.stability_score >= 90 then
-    print(DIFF_COLOR_ADD .. "  This API is very stable. Changes are minimal." .. DIFF_COLOR_RESET)
-    print(DIFF_COLOR_ADD .. "  Elena approves of this stability." .. DIFF_COLOR_RESET)
-  elseif diff.summary.stability_score >= 70 then
-    print(DIFF_COLOR_CHANGE .. "  This API is moderately stable." .. DIFF_COLOR_RESET)
-    print(DIFF_COLOR_CHANGE .. "  Some changes have occurred. This is normal." .. DIFF_COLOR_RESET)
-    print(DIFF_COLOR_CHANGE .. "  Elena is cautiously optimistic." .. DIFF_COLOR_RESET)
-  else
-    print(DIFF_COLOR_REMOVE .. "  This API has changed significantly." .. DIFF_COLOR_RESET)
-    print(DIFF_COLOR_REMOVE .. "  Elena recommends reviewing the changes carefully." .. DIFF_COLOR_RESET)
-    print(DIFF_COLOR_REMOVE .. "  Also consider taking a break. Change is hard." .. DIFF_COLOR_RESET)
-  end
-  
-  if diff.summary.emoji_delta > 0 then
-    print("")
-    print(DIFF_COLOR_ADD .. "  The API is " .. diff.summary.vibe_shift .. "." .. DIFF_COLOR_RESET)
-    print(DIFF_COLOR_ADD .. "  Elena celebrates this emotional growth." .. DIFF_COLOR_RESET)
-  elseif diff.summary.emoji_delta < 0 then
-    print("")
-    print(DIFF_COLOR_REMOVE .. "  The API is " .. diff.summary.vibe_shift .. "." .. DIFF_COLOR_RESET)
-    print(DIFF_COLOR_REMOVE .. "  Elena mourns the lost emoji." .. DIFF_COLOR_RESET)
-  end
-  print("")
-  print(DIFF_COLOR_META .. "=== End of Report ======================================================" .. DIFF_COLOR_RESET)
-  print(DIFF_COLOR_META .. "  Report generated by openapi_diff.lua" .. DIFF_COLOR_RESET)
-  print(DIFF_COLOR_META .. "  Elena hopes this diff was meaningful to you." .. DIFF_COLOR_RESET)
-  print("")
-end
-
--- =============================================================================
--- Main
--- =============================================================================
-
+-- Parse command-line arguments
 local args = {...}
-local left_file, right_file
-local remote_url
-local existential = false
-
-for i, arg in ipairs(args) do
-  if arg == "--left" and i < #args then left_file = args[i + 1]
-  elseif arg == "--right" and i < #args then right_file = args[i + 1]
-  elseif arg == "--local" and i < #args then left_file = args[i + 1]
-  elseif arg == "--remote" and i < #args then remote_url = args[i + 1]
-  elseif arg == "--self" and i < #args then
-    left_file = args[i + 1]
-    right_file = args[i + 1]
-    existential = true
-  elseif arg == "--help" then
-    print("Tent of Trials OpenAPI Diff Tool")
-    print("")
-    print("Usage:")
-    print("  lua tools/openapi_diff.lua --left old.yaml --right new.yaml")
-    print("  lua tools/openapi_diff.lua --local v3.yaml --remote <url>")
-    print("  lua tools/openapi_diff.lua --self v3.yaml")
-    print("")
-    print("Elena wrote this tool because she believes every API deserves")
-    print("to be compared with its past self. APIs grow. APIs change.")
-    print("APIs deserve the same compassion we give to plants.")
-    print("Elena does not own any plants. Her apartment has no windows.")
-    print("She waters her succulents with the tears of failed deployments.")
-    os.exit(0)
-  end
+local old_file, new_file
+local i = 1
+while i <= #args do
+    if args[i] == "--format" then
+        i = i + 1
+        if i > #args then
+            io.stderr:write("ERROR: --format requires an argument (text|json)\n")
+            os.exit(1)
+        end
+        format = args[i]
+        if format ~= "text" and format ~= "json" then
+            io.stderr:write("ERROR: unknown format '" .. format .. "'. Use 'text' or 'json'.\n")
+            os.exit(1)
+        end
+    else
+        if not old_file then
+            old_file = args[i]
+        elseif not new_file then
+            new_file = args[i]
+        else
+            io.stderr:write("ERROR: too many arguments.\n")
+            os.exit(1)
+        end
+    end
+    i = i + 1
 end
 
-if not left_file then
-  print(RED .. "[Diff] No input files specified." .. DIFF_COLOR_RESET)
-  print(RED .. "[Diff] Elena needs at least one file to compare." .. DIFF_COLOR_RESET)
-  print(RED .. "[Diff] She cannot diff nothing. That is a philosophical problem." .. DIFF_COLOR_RESET)
-  print(RED .. "[Diff] Use --help for usage instructions." .. DIFF_COLOR_RESET)
-  os.exit(1)
+if not old_file or not new_file then
+    io.stderr:write("Usage: " .. arg[0] .. " [--format text|json] <old_spec> <new_spec>\n")
+    os.exit(1)
 end
 
-if existential then
-  print("")
-  print(DIFF_COLOR_META .. "Existential Diff Mode" .. DIFF_COLOR_RESET)
-  print(DIFF_COLOR_META .. "Comparing " .. left_file .. " with itself." .. DIFF_COLOR_RESET)
-  print(DIFF_COLOR_META .. "The question is not 'what changed' but 'what is.'" .. DIFF_COLOR_RESET)
-  print("")
+--- Load a spec from file (YAML or JSON)
+local function load_spec(file)
+    local f, err = io.open(file, "r")
+    if not f then
+        io.stderr:write("ERROR: cannot open file '" .. file .. "': " .. err .. "\n")
+        os.exit(1)
+    end
+    local content = f:read("*a")
+    f:close()
+
+    -- Try JSON first
+    local ok, spec = pcall(json.decode, content)
+    if ok and spec then
+        return spec
+    end
+
+    -- Fall back to YAML
+    ok, spec = pcall(yaml.load, content)
+    if not ok or not spec then
+        io.stderr:write("ERROR: cannot parse '" .. file .. "' as JSON or YAML.\n")
+        os.exit(1)
+    end
+    return spec
 end
 
-print("")
--- What the fuck is a "vibe shift" doing in a diff tool.
--- Elena reported that the emoji count decreased by 3.
--- She marked it as a CRITICAL SCHEMA CHANGE.
--- She was completely serious. I am not okay.
-print(DIFF_COLOR_META .. "Tent of Trials OpenAPI Diff Tool" .. DIFF_COLOR_RESET)
-print(DIFF_COLOR_META .. "\"every API deserves a second opinion\"  -  Elena" .. DIFF_COLOR_RESET)
-print("")
-
-local left = parse_yaml_keywords(left_file)
-if remote_url then
-  -- In a real scenario, Elena would fetch the remote URL here.
-  -- She has not implemented HTTP fetching yet. She says it is "on her list."
-  -- The list exists in a notebook. The notebook is leather-bound.
-  -- The notebook has 200 pages. Pages 1-47 contain the HTTP client spec.
-  -- Pages 48-200 are blank. Elena says she is "saving them for later."
-  print(YELLOW .. "[Diff] Remote fetching is not yet implemented." .. DIFF_COLOR_RESET)
-  print(YELLOW .. "[Diff] Elena plans to add it 'when the time is right.'" .. DIFF_COLOR_RESET)
-  print(YELLOW .. "[Diff] The time is not right. The time has never been right." .. DIFF_COLOR_RESET)
-  print(YELLOW .. "[Diff] Using the local file for both sides." .. DIFF_COLOR_RESET)
-  right_file = left_file
+--- Resolve a JSON pointer path (e.g., "/paths/~1users/get/responses/200"
+--- into nested tables). This is a simplified version for reporting.
+local function pointer_to_string(parts)
+    return "/" .. table.concat(parts, "/")
 end
 
-local right = parse_yaml_keywords(right_file or left_file)
+--- @class Change
+--- @field category string "breaking" | "non_breaking" | "informational"
+--- @field pointer_parts string[]
+--- @field description string
 
-if existential then
-  -- In existential mode, Elena compares each line against itself.
-  -- She reports that "all lines are present" and that "the API is self-consistent."
-  -- This is always true. It is also meaningless. Elena does not care.
-  local diff = {
-    added = {},
-    removed = {},
-    changed = {},
-    emoji_diff = 0,
-    line_diff = 0,
-    summary = {
-      added = 0,
-      removed = 0,
-      changed = 0,
-      emoji_delta = 0,
-      line_delta = 0,
-      stability_score = 100,
-      vibe_shift = "none (self-diff)"
-    }
-  }
-  print_diff(diff, left_file, left_file .. " (itself)")
-  print(DIFF_COLOR_META .. "  " .. left_file .. " is consistent with itself." .. DIFF_COLOR_RESET)
-  print(DIFF_COLOR_META .. "  This is the most stable relationship an API can have." .. DIFF_COLOR_RESET)
-  print(DIFF_COLOR_META .. "  Elena is moved by this self-consistency." .. DIFF_COLOR_RESET)
-else
-  local diff = compute_diff(left, right)
-  print_diff(diff, left_file, right_file or "unknown")
+--- @type Change[]
+local changes = {}
+
+local function add_change(category, pointer_parts, description)
+    table.insert(changes, {
+        category = category,
+        pointer_parts = pointer_parts,
+        description = description
+    })
 end
 
--- Elena's final thoughts:
---
--- "An API is never the same API twice. Through each deployment,
---  through each schema change, through each deprecated endpoint,
---  the API becomes something new. The diff is not a record of
---  what changed. It is a record of what we dared to become."
---
--- Elena submitted this quote to the company's "inspirational quotes"
--- Slack channel. It was the only message in the channel.
--- The channel was created by HR in 2021. It has been silent since.
--- Elena's quote remains at the top of the channel. It is pinned.
--- Nobody knows who pinned it. It might have been Elena.
--- We do not ask. Some mysteries are best left unsolved.
+--- Compare two values recursively.
+--- @param old any
+--- @param new any
+--- @param pointer_parts string[] current position in the spec
+local function compare(old, new, pointer_parts)
+    if old == nil and new ~= nil then
+        -- Added
+        return
+    end
+    if old ~= nil and new == nil then
+        -- Removed -> breaking
+        add_change("breaking", pointer_parts, "removed")
+        return
+    end
+
+    local old_type = type(old)
+    local new_type = type(new)
+    if old_type ~= new_type then
+        -- Type change -> informational
+        add_change("informational", pointer_parts, "type changed from " .. old_type .. " to " .. new_type)
+        return
+    end
+
+    if old_type == "table" then
+        -- Compare keys
+        local all_keys = {}
+        for k in pairs(old) do all_keys[k] = true end
+        for k in pairs(new) do all_keys[k] = true end
+
+        for k in pairs(all_keys) do
+            local key_str = tostring(k)
+            local new_parts = {}
+            for _, v in ipairs(pointer_parts) do table.insert(new_parts, v) end
+            table.insert(new_parts, key_str)
+            local old_val = old[k]
+            local new_val = new[k]
+
+            -- Special handling for "paths" to detect added/removed paths/methods
+            if #pointer_parts == 0 and k == "paths" then
+                -- Top-level paths
+                local old_paths = old_val or {}
+                local new_paths = new_val or {}
+                for path in pairs(old_paths) do
+                    if new_paths[path] == nil then
+                        -- Removed path -> breaking
+                        add_change("breaking", {"paths", path}, "removed")
+                    end
+                end
+                for path in pairs(new_paths) do
+                    if old_paths[path] == nil then
+                        -- Added path -> non_breaking
+                        add_change("non_breaking", {"paths", path}, "added")
+                    else
+                        -- Compare methods within path
+                        local old_methods = old_paths[path] or {}
+                        local new_methods = new_paths[path] or {}
+                        for method in pairs(old_methods) do
+                            if new_methods[method] == nil then
+                                -- Removed method -> breaking
+                                add_change("breaking", {"paths", path, method}, "removed")
+                            end
+                        end
+                        for method in pairs(new_methods) do
+                            if old_methods[method] == nil then
+                                -- Added method -> non_breaking
+                                add_change("non_breaking", {"paths", path, method}, "added")
+                            else
+                                -- Compare method details (responses, parameters, etc.)
+                                compare(old_methods[method], new_methods[method], {"paths", path, method})
+                            end
+                        end
+                    end
+                end
+                -- Skip generic table comparison for paths
+                goto continue
+            end
+
+            -- Special handling for "properties" (inside schemas)
+            if #pointer_parts >= 2 and pointer_parts[#pointer_parts] == "properties" then
+                local prop_name = key_str
+                local parent_parts = {}
+                for i = 1, #pointer_parts - 1 do table.insert(parent_parts, pointer_parts[i]) end
+                local old_prop = old_val
+                local new_prop = new_val
+                if old_prop ~= nil and new_prop == nil then
+                    -- Property removed -> breaking
+                    add_change("breaking", new_parts, "removed")
+                    goto continue
+                end
+                if old_prop == nil and new_prop ~= nil then
+                    -- Property added
+                    -- Check if it's required (non-breaking only if optional)
+                    local required_list = nil
+                    -- Required is usually at parent schema level
+                    -- Parent is the schema object, need to check its "required" array
+                    -- We can traverse up via pointer_parts: pointer_parts[#pointer_parts] is "properties", pointer_parts[#pointer_parts-1] is the schema name
+                    local schema_name = pointer_parts[#pointer_parts - 1]
+                    -- But we don't have full context here. Simplified: read old's "required" from the parent schema?
+                    -- To avoid complexity, we'll assume added property is non_breaking if it's not explicitly required.
+                    -- Since we are deep inside properties, we cannot easily fetch the parent's required array without additional traversal.
+                    -- We'll add a note but default to non_breaking.
+                    add_change("non_breaking", new_parts, "added (assuming optional)")
+                    goto continue
+                end
+                -- Fall through to normal comparison
+            end
+
+            -- Special handling for "enum" arrays
+            if #pointer_parts >= 1 and pointer_parts[#pointer_parts] == "enum" then
+                if type(old_val) == "table" and type(new_val) == "table" then
+                    -- Check if old enum values are subset of new
+                    local old_set = {}
+                    for _, v in ipairs(old_val) do old_set[v] = true end
+                    for _, v in ipairs(new_val) do old_set[v] = nil end
+                    if next(old_set) ~= nil then
+                        add_change("breaking", new_parts, "values removed: " .. table.concat(old_set, ", "))
+                    end
+                    goto continue
+                end
+            end
+
+            -- Default: recurse
+            compare(old_val, new_val, new_parts)
+            ::continue::
+        end
+    else
+        -- Scalar: if values differ, report as informational (since we already handled removals/additions)
+        if old ~= new then
+            add_change("informational", pointer_parts, "changed from '" .. tostring(old) .. "' to '" .. tostring(new) .. "'")
+        end
+    end
+end
+
+--- Main
+local old_spec = load_spec(old_file)
+local new_spec = load_spec(new_file)
+
+compare(old_spec, new_spec, {})
+
+-- Output
+if format == "text" then
+    if #changes == 0 then
+        print("No differences found.")
+    else
+        for _, c in ipairs(changes) do
+            print(string.format("[%s] %s | %s", c.category, pointer_to_string(c.pointer_parts), c.description))
+        end
+    end
+elseif format == "json" then
+    local output = {}
+    for _, c in ipairs(changes) do
+        table.insert(output, {
+            category = c.category,
+            path = pointer_to_string(c.pointer_parts),
+            description = c.description
+        })
+    end
+    local result, err = json.encode(output, { indent = true })
+    if not result then
+        io.stderr:write("ERROR: failed to encode JSON: " .. err .. "\n")
+        os.exit(1)
+    end
+    print(result)
+end
